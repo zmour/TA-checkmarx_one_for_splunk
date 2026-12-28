@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from TIPCommon.base.action import ExecutionState
+
+from checkmarx_one.actions.ping import Ping
+from checkmarx_one.actions.search_audit_events import SearchAuditEvents
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from checkmarx_one.tests.conftest import ProductSession
+
+PARAMETERS = {"Hours Back": "24", "Max Results To Return": "50"}
+
+
+def _gets(session: ProductSession) -> list:
+    return [r.request for r in session.request_history if r.request.method.value == "GET"]
+
+
+def test_ping(run: Callable, answers: list) -> None:
+    answers.append((
+        200,
+        {
+            "events": [
+                {
+                    "eventDate": "2026-12-01T10:00:00Z",
+                    "eventID": "e1",
+                    "eventType": "sast-result.update",
+                    "actionUserId": "u1",
+                    "ipAddress": "203.0.113.10",
+                }
+            ],
+            "totalFilteredCount": 1,
+        },
+    ))
+    assert run(Ping).execution_state == ExecutionState.COMPLETED
+
+
+def test_ping_wrong_credentials(run: Callable, answers: list) -> None:
+    answers.append((401, {"message": "Unauthorized"}))
+    action = run(Ping)
+    assert action.execution_state == ExecutionState.FAILED
+    assert "test-value" not in action.error_output_message + action.output_message
+
+
+def test_search_audit_events_retries_and_reads_all_pages(run: Callable, session: ProductSession, answers: list) -> None:
+    pages = [
+        {
+            "events": [
+                {
+                    "eventDate": "2026-12-01T10:00:00Z",
+                    "eventID": "e1",
+                    "eventType": "sast-result.update",
+                    "actionUserId": "u1",
+                    "ipAddress": "203.0.113.10",
+                }
+            ],
+            "totalFilteredCount": 1,
+        }
+    ]
+    answers.extend([(429, {}), *((200, page) for page in pages)])
+    action = run(SearchAuditEvents, PARAMETERS)
+    assert action.execution_state == ExecutionState.COMPLETED
+    assert action.output_message.startswith("Found 1 audit events")
+    assert len(action.json_results) == 1
+    requests = _gets(session)
+    assert len(requests) == len(pages) + 1
+    assert all(r.url.path == "/api/audit-events/" for r in requests)
+
+
+def test_search_audit_events_refuses_a_wrong_period(run: Callable) -> None:
+    action = run(SearchAuditEvents, {"Hours Back": "0", "Max Results To Return": "50"})
+    assert action.execution_state == ExecutionState.FAILED
